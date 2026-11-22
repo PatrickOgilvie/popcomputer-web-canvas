@@ -1,4 +1,5 @@
 import { expect } from 'bun:test'
+import type { D1Database } from '@cloudflare/workers-types'
 import { Layer, Redacted } from 'effect'
 import { signedIn, testBrowser, testClock, testEnv, testRateLimiter, type TestBrowser } from '@popcomputer/web/testing'
 import { app } from '../src/app'
@@ -10,14 +11,19 @@ import '../src/routes'
 
 export { app }
 
-/** The Worker's bindings, with a new, empty D1 database. */
-export async function freshEnv() {
-  return testEnv(await freshBindings())
+/**
+ * The Worker's bindings, with a new, empty D1 database. Given a `database`,
+ * it uses that one as it is: a fuzz property's cases share one and empty it
+ * as each starts, since a new database takes several times what a request
+ * does. The sign-in limiter is new either way.
+ */
+export async function freshEnv(database?: D1Database) {
+  return testEnv(await freshBindings(database))
 }
 
-export async function freshBindings() {
+export async function freshBindings(database?: D1Database) {
   return {
-    DB: await databases.fresh(),
+    DB: database ?? (await databases.fresh()),
     BETTER_AUTH_SECRET: 'test-only-secret-0123456789abcdef0123456789',
     // The address the tests' requests go to, as bun run dev's are its own.
     APP_URL: 'http://localhost',

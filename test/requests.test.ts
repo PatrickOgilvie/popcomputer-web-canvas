@@ -14,7 +14,7 @@
  * given values here.
  */
 import { expect, test } from 'bun:test'
-import { count, inArray, sql } from 'drizzle-orm'
+import { count, getTableName, inArray, sql } from 'drizzle-orm'
 import { Redacted } from 'effect'
 import {
   brokenPromises,
@@ -34,10 +34,11 @@ import {
 import { signedIn, testEnv } from '@popcomputer/web/testing'
 import { routes } from '../src/app'
 import { CANVAS_SIZE } from '../src/canvas'
-import { createDb } from '../src/db'
+import { createDb, type Database } from '../src/db'
 import { paths } from '../src/paths'
-import { paints, pixels, session, user } from '../src/schema'
+import { account, paints, pixels, rateLimit, session, user, verification } from '../src/schema'
 import { app, freshEnv } from './app'
+import { databases } from './databases'
 
 // Text only each member's own records hold: an answer that shows it to
 // anyone else leaked it. The canvas shows painters by name, never by email
@@ -185,15 +186,62 @@ const nextAddress = () => {
   return `10.${(addresses >> 16) & 255}.${(addresses >> 8) & 255}.${addresses & 255}`
 }
 
+// One database for every case, emptied as each starts: a new one takes several
+// times what a request does. Each case still gets its own sign-in limiter
+// from freshEnv().
+let shared: Awaited<ReturnType<typeof databases.fresh>> | undefined
+
+/**
+ * Empties every table, those whose rows name a user before the users, and
+ * forgets the number SQLite gave the last paint, so a case's first paint is
+ * 1 again, as in a new database. A statement a line, as D1's `exec` takes
+ * them, all or none: one trip to the database, where `db.batch` crosses to
+ * Miniflare two or three times for each statement it is given.
+ */
+const emptying = [
+  ...[pixels, paints, session, account, verification, rateLimit, user].map((table) => `DELETE FROM "${getTableName(table)}"`),
+  `DELETE FROM sqlite_sequence WHERE name = '${getTableName(paints)}'`,
+].join('\n')
+
+/**
+ * The rows the rules watch, read in one round trip: every paint, the
+ * canvas as one string (4,096 rows read apart would take longer than the
+ * request), the members' sessions and accounts (joining in makes a guest
+ * and their session), and how many users there are.
+ */
+async function watched(db: Database) {
+  const [paintRows, [canvas], sessionRows, memberRows, [users]] = await db.batch([
+    db.select({ id: paints.id, userId: paints.userId, x: paints.x, y: paints.y, color: paints.color }).from(paints).orderBy(paints.id),
+    db.select({ cells: sql<string | null>`group_concat(${pixels.x} || ',' || ${pixels.y} || ',' || ${pixels.color} || ',' || ifnull(${pixels.userId}, ''), ';')` }).from(pixels),
+    db.select({ id: session.id, userId: session.userId, token: session.token, expiresAt: session.expiresAt })
+      .from(session)
+      .where(inArray(session.userId, seeded))
+      .orderBy(session.id),
+    db.select({ id: user.id, userId: user.id, name: user.name, email: user.email, isAnonymous: user.isAnonymous })
+      .from(user)
+      .where(inArray(user.id, seeded))
+      .orderBy(user.id),
+    db.select({ users: count() }).from(user),
+  ])
+
+  return { paints: paintRows, pixels: pixelsOf(canvas?.cells ?? null), sessions: sessionRows, members: memberRows, users: users?.users ?? 0 }
+}
+
+/** The rows every case starts from, as `watched` read them for the first. */
+let start: Awaited<ReturnType<typeof watched>> | undefined
+
 async function send(generated: FuzzRequest<Person>): Promise<Refusal> {
   const sent = { ...generated, headers: { ...generated.headers, 'cf-connecting-ip': nextAddress() } }
-  const bindings = await freshEnv()
+  shared ??= await databases.fresh()
+  const bindings = await freshEnv(shared)
 
   if (bindings.DB === undefined) throw new Error('freshEnv gives DB a database.')
 
   const db = createDb(bindings.DB)
   const last = CANVAS_SIZE - 1
 
+  // As the case starts, not as it ends, so a case that throws leaves the next nothing.
+  await bindings.DB.exec(emptying)
   await db.batch([
     db.insert(user).values([people.ada.user, people.grace.user]),
     db.insert(session).values([people.ada.session, people.grace.session]),
@@ -218,38 +266,17 @@ async function send(generated: FuzzRequest<Person>): Promise<Refusal> {
     FROM cell
   `)
 
-  /**
-   * The rows the rules watch, read in one round trip: every paint, the
-   * canvas as one string (4,096 rows read apart would take longer than the
-   * request), the members' sessions and accounts (joining in makes a guest
-   * and their session), and how many users there are.
-   */
-  const watched = async () => {
-    const [paintRows, [canvas], sessionRows, memberRows, [users]] = await db.batch([
-      db.select({ id: paints.id, userId: paints.userId, x: paints.x, y: paints.y, color: paints.color }).from(paints).orderBy(paints.id),
-      db.select({ cells: sql<string | null>`group_concat(${pixels.x} || ',' || ${pixels.y} || ',' || ${pixels.color} || ',' || ifnull(${pixels.userId}, ''), ';')` }).from(pixels),
-      db.select({ id: session.id, userId: session.userId, token: session.token, expiresAt: session.expiresAt })
-        .from(session)
-        .where(inArray(session.userId, seeded))
-        .orderBy(session.id),
-      db.select({ id: user.id, userId: user.id, name: user.name, email: user.email, isAnonymous: user.isAnonymous })
-        .from(user)
-        .where(inArray(user.id, seeded))
-        .orderBy(user.id),
-      db.select({ users: count() }).from(user),
-    ])
-
-    return { paints: paintRows, pixels: pixelsOf(canvas?.cells ?? null), sessions: sessionRows, members: memberRows, users: users?.users ?? 0 }
-  }
-
-  const before = await watched()
+  // Every case starts from the same rows, so they are read once: a case that
+  // started from others would show the difference as its request's doing.
+  start ??= await watched(db)
+  const before = start
   const env = sent.person === null ? bindings : testEnv(signedIn(signedInAs(sent.person)), bindings)
   const answer = await sendFuzzRequest(app, sent, env)
 
   // A request fetch refuses to make never reaches the Worker.
   if (answer === undefined) return undefined
 
-  const after = await watched()
+  const after = await watched(db)
   const paintChange = { before: before.paints, after: after.paints }
   const pixelChange = { before: before.pixels, after: after.pixels }
   const sessionChange = { before: before.sessions, after: after.sessions }
