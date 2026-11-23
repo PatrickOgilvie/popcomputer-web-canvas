@@ -14,7 +14,7 @@
  * given values here.
  */
 import { expect, test } from 'bun:test'
-import { count, getTableName, inArray, sql } from 'drizzle-orm'
+import { count, inArray, sql } from 'drizzle-orm'
 import { Redacted } from 'effect'
 import {
   brokenPromises,
@@ -36,7 +36,7 @@ import { routes } from '../src/app'
 import { CANVAS_SIZE } from '../src/canvas'
 import { createDb, type Database } from '../src/db'
 import { paths } from '../src/paths'
-import { account, paints, pixels, rateLimit, session, user, verification } from '../src/schema'
+import { paints, pixels, session, user } from '../src/schema'
 import { app, freshEnv } from './app'
 import { databases } from './databases'
 
@@ -187,21 +187,50 @@ const nextAddress = () => {
 }
 
 // One database for every case, emptied as each starts: a new one takes several
-// times what a request does. Each case still gets its own sign-in limiter
-// from freshEnv().
-let shared: Awaited<ReturnType<typeof databases.fresh>> | undefined
+// times what a request does. `empty()` deletes every row in one round trip and
+// restarts the ids, so a case's first paint is 1 again, as in a new database.
+// Each case still gets its own sign-in limiter from freshEnv().
+const { database, empty } = await databases.reusable()
+const db = createDb(database)
+const last = CANVAS_SIZE - 1
+
+/** A statement Drizzle builds, prepared and bound once: each prepare and bind is a round trip. */
+const prepared = (query: { toSQL(): { sql: string; params: unknown[] } }) => {
+  const { sql: text, params } = query.toSQL()
+  return database.prepare(text).bind(...params)
+}
 
 /**
- * Empties every table, those whose rows name a user before the users, and
- * forgets the number SQLite gave the last paint, so a case's first paint is
- * 1 again, as in a new database. A statement a line, as D1's `exec` takes
- * them, all or none: one trip to the database, where `db.batch` crosses to
- * Miniflare two or three times for each statement it is given.
+ * The rows every case starts from, prepared once and sent in one batch, so
+ * a case seeds in one round trip.
  */
-const emptying = [
-  ...[pixels, paints, session, account, verification, rateLimit, user].map((table) => `DELETE FROM "${getTableName(table)}"`),
-  `DELETE FROM sqlite_sequence WHERE name = '${getTableName(paints)}'`,
-].join('\n')
+const seedRows = [
+  prepared(db.insert(user).values([people.ada.user, people.grace.user])),
+  prepared(db.insert(session).values([people.ada.session, people.grace.session])),
+  // Each has painted before, long enough ago that the cooldown has passed,
+  // so the feed and the replay name both.
+  prepared(
+    db.insert(paints).values([
+      { userId: canaries.ada.id, x: 0, y: 0, color: 5, createdAt: since },
+      { userId: canaries.grace.id, x: last, y: last, color: 12, createdAt: since },
+    ])
+  ),
+  // Every pixel of the canvas is one of theirs, in a checkerboard, so each
+  // paint lands on a member's pixel, half the time another member's.
+  database
+    .prepare(`
+      WITH RECURSIVE cell(x, y) AS (
+        SELECT 0, 0
+        UNION ALL
+        SELECT CASE WHEN x = ?1 THEN 0 ELSE x + 1 END, CASE WHEN x = ?1 THEN y + 1 ELSE y END
+        FROM cell WHERE x < ?1 OR y < ?1
+      )
+      INSERT INTO pixels (x, y, color, user_id, painted_at)
+      SELECT x, y, (x + y) % 16, CASE WHEN (x + y) % 2 = 0 THEN ?2 ELSE ?3 END, ?4
+      FROM cell
+    `)
+    .bind(last, canaries.ada.id, canaries.grace.id, since.getTime()),
+]
 
 /**
  * The rows the rules watch, read in one round trip: every paint, the
@@ -232,39 +261,11 @@ let start: Awaited<ReturnType<typeof watched>> | undefined
 
 async function send(generated: FuzzRequest<Person>): Promise<Refusal> {
   const sent = { ...generated, headers: { ...generated.headers, 'cf-connecting-ip': nextAddress() } }
-  shared ??= await databases.fresh()
-  const bindings = await freshEnv(shared)
-
-  if (bindings.DB === undefined) throw new Error('freshEnv gives DB a database.')
-
-  const db = createDb(bindings.DB)
-  const last = CANVAS_SIZE - 1
+  const bindings = await freshEnv(database)
 
   // As the case starts, not as it ends, so a case that throws leaves the next nothing.
-  await bindings.DB.exec(emptying)
-  await db.batch([
-    db.insert(user).values([people.ada.user, people.grace.user]),
-    db.insert(session).values([people.ada.session, people.grace.session]),
-    // Each has painted before, long enough ago that the cooldown has passed,
-    // so the feed and the replay name both.
-    db.insert(paints).values([
-      { userId: canaries.ada.id, x: 0, y: 0, color: 5, createdAt: since },
-      { userId: canaries.grace.id, x: last, y: last, color: 12, createdAt: since },
-    ]),
-  ])
-  // Every pixel of the canvas is one of theirs, in a checkerboard, so each
-  // paint lands on a member's pixel, half the time another member's.
-  await db.run(sql`
-    WITH RECURSIVE cell(x, y) AS (
-      SELECT 0, 0
-      UNION ALL
-      SELECT CASE WHEN x = ${last} THEN 0 ELSE x + 1 END, CASE WHEN x = ${last} THEN y + 1 ELSE y END
-      FROM cell WHERE x < ${last} OR y < ${last}
-    )
-    INSERT INTO pixels (x, y, color, user_id, painted_at)
-    SELECT x, y, (x + y) % 16, CASE WHEN (x + y) % 2 = 0 THEN ${canaries.ada.id} ELSE ${canaries.grace.id} END, ${since.getTime()}
-    FROM cell
-  `)
+  await empty()
+  await database.batch(seedRows)
 
   // Every case starts from the same rows, so they are read once: a case that
   // started from others would show the difference as its request's doing.
